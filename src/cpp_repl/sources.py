@@ -1,6 +1,9 @@
 """Files as inputs: a C++ source, or a .repl of inputs as typed."""
 
+import errno
+import os
 import re
+import stat
 import textwrap
 from pathlib import Path
 
@@ -358,10 +361,39 @@ def is_cpp(path):
     return Path(path).suffix in CPP_SUFFIXES
 
 
+def read_regular(path):
+    """The text of a regular file; no other type of file is opened. A
+    directory raises IsADirectoryError; a FIFO, a device and a socket raise
+    OSError('not a regular file'), so a writer that waits on a FIFO goes on
+    waiting. The open does not wait either, for a FIFO put in the place of
+    the file after the stat; the read blocks, as Path.read_text reads."""
+    mode = os.stat(path).st_mode
+    if stat.S_ISDIR(mode):
+        raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), str(path))
+    if not stat.S_ISREG(mode):
+        raise OSError('not a regular file')
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    except OSError as e:
+        if e.errno == errno.ENXIO:   # a socket, or a device that has no driver, put in its place
+            raise OSError('not a regular file') from None
+        raise
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):   # another file put in its place after the stat
+            raise OSError('not a regular file')
+        os.set_blocking(fd, True)
+    except BaseException:
+        os.close(fd)
+        raise
+    with open(fd) as f:
+        return f.read()
+
+
 def inputs_from_file(path, skip=PRELUDE_NAMES):
-    """A C++ source's or a .repl file's inputs, with their origins in it."""
+    """A C++ source's or a .repl file's inputs, with their origins in it.
+    The file must be a regular file (read_regular)."""
     path = Path(path)
-    text = path.read_text()
+    text = read_regular(path)
     if is_cpp(path):
         return inputs_from_cpp(text, path.resolve().parent, path.name, skip, path=str(path))
     return inputs_from_repl(text, path=str(path))

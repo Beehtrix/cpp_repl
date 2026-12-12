@@ -35,3 +35,13 @@ def test_versions_agree():
     assert set(re.findall(r'^ARG LLVM_MAJOR=(\d+)$', dockerfile, re.M)) == {str(LLVM_RELEASE)}
     results = json.loads((ROOT / 'tests' / 'compat' / 'results' / f'compat-llvm{LLVM_RELEASE}.json').read_text())
     assert results['version'].split('.')[0] == str(LLVM_RELEASE)
+
+
+def test_the_standard_prelude_guards_format():
+    """libstdc++ 12 has no <format>, and cpp-repl did not start there: the
+    standard prelude includes <format> under __has_include only."""
+    prelude = (PACKAGE / 'prelude' / 'cpp_repl_std.h').read_text()
+    # Each include of <format>, in any spacing or with quotes: the guarded one only.
+    includes = re.findall(r'^[ \t]*#[ \t]*include[ \t]*[<"][ \t]*format[ \t]*[>"].*$', prelude, re.M)
+    assert includes == ['#include <format>']
+    assert '#if __has_include(<format>)\n#include <format>\n#endif\n' in prelude

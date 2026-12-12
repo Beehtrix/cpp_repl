@@ -218,10 +218,10 @@ its own.
      `ValueError` has the encoding errors and a path with a NUL byte.
   3. `%load` with no argument writes its usage line, as today. With an
      argument it calls `inputs_from_file` (`src/cpp_repl/sources.py`, which
-     reads the file) with no test of the path before the call, and it catches
-     `OSError` and `ValueError` from that call. A missing file, a directory, a
-     file that the user cannot read and a file that does not decode give the
-     line of item 4. The inputs run after the call, outside the catch.
+     reads the file, item 7), and it catches `OSError` and `ValueError` from
+     that call. A missing file, a directory, a file that the user cannot
+     read, a file that does not decode, a FIFO, a device and a socket give
+     the line of item 4. The inputs run after the call, outside the catch.
   4. The line is `NAME: cannot write PATH: REASON` for `%save` and
      `%save-cpp`, and `NAME: cannot read PATH: REASON` for `%load`. PATH is
      the argument as typed. REASON is the `strerror` of the error, or its text
@@ -233,19 +233,72 @@ its own.
      with `isError`. The `tainted` flag does not change.
   6. `%lib` changes in the helper only. clang-repl reports a library that it
      cannot load, as today.
-- *Scope.* B1 keeps the servers for the errors of these commands. Issue 15 has
-  the other exceptions of the servers. B1 corrects the `%load` half of
-  issue 13. No test and no document holds the present answers.
+  7. `inputs_from_file` reads its file through a new helper of
+     `sources.py`, `read_regular`, which reads a regular file only and
+     opens no other type of file. First the helper gets the type of the
+     file with `stat`, which follows symbolic links. A directory raises
+     `IsADirectoryError`, whose `strerror` is `Is a directory`. A FIFO, a
+     device and a socket raise `OSError` with the text `not a regular file`,
+     and the helper does not open them: a writer that waits on a FIFO
+     continues to wait. Then the helper opens the file with `O_NONBLOCK`, so
+     that a FIFO put in the place of the file after the `stat` does not make
+     the open wait, and `fstat` checks the type of the open file again. The
+     open of a socket fails with `ENXIO`, and the helper gives the same
+     `OSError` for it. The read itself blocks, as `Path.read_text` reads.
+     The command line tests its files with `is_file()` before it reads them
+     (`src/cpp_repl/cli.py`), so its files read as before.
+  8. The texts that define the exit status 1 and the `--json` status
+     `error` name the file commands too: the epilog of `--help`
+     (`src/cpp_repl/cli.py`), the description of the MCP tool `run_cpp`
+     (`src/cpp_repl/mcp.py`), the docstring of `JsonOutput`
+     (`src/cpp_repl/session.py`), `docs/usage.md`, the skill `run-cpp`
+     (`skills/run-cpp/SKILL.md`) and tutorial 04
+     (`docs/tutorials/04-scripts-and-agents.md`). Each one says that 1, or
+     `error`, is an input that did not compile or link, a `%save`,
+     `%save-cpp` or `%load` that could not write or read its file, or a
+     `%lib` whose library clang-repl could not load.
+- *Scope.* B1 keeps the servers for the errors of these commands. Issue 15
+  ([#69](https://github.com/farhatnadim/cpp_repl/issues/69)) has the other
+  exceptions of the servers, with a NUL byte in the path of `run_cpp_file`.
+  B1 corrects the `%load` half of issue 13
+  ([#67](https://github.com/farhatnadim/cpp_repl/issues/67)).
+  [#87](https://github.com/farhatnadim/cpp_repl/issues/87) has a failed
+  `%save` that leaves an existing file empty, and
+  [#88](https://github.com/farhatnadim/cpp_repl/issues/88) has a `%save` to a
+  FIFO and `run_cpp_file` with a FIFO or a device.
+  [#90](https://github.com/farhatnadim/cpp_repl/issues/90) has a `.cpp` file
+  whose quoted include is in a folder that cannot be searched, and
+  [#91](https://github.com/farhatnadim/cpp_repl/issues/91) a `%lib` path that
+  starts with `./`. No test and no document holds the present answers.
 - *Tests.* `tests/test_session.py`, with its `make()` over the fake
   clang-repl: `%save` and `%save-cpp` into a missing directory, with a
-  directory as the target and with `~nosuchuser`; `%load` of a missing file,
-  of a directory and of a file that is not UTF-8. Each prints one line, the
-  journal is the same, and the next input runs. One test, beside the tests of
-  `--batch` and `--json`: a `.repl` file with a failed `%save` ends `--batch`
-  with status 1 and gives a `--json` record with the status `error`.
-  `tests/test_mcp.py`, with its `Client`: `save_cpp` into a missing directory,
-  and `save_cpp` and `run_cpp_file` with `~nosuchuser`, answer with `isError`,
-  and the next call gets its answer.
+  directory as the target, with `~nosuchuser` and with a NUL byte in
+  `~user`; `%load` of a missing file, of a directory and of a file that is
+  not UTF-8. Each prints one line, the journal is the same, and the next
+  input runs. `%load` of a FIFO, of a device (`/dev/null`) and of a socket
+  prints `not a regular file` at once: an alarm fails the test when the
+  command waits 10 s. The FIFO has a writer that waits: it still waits
+  after the `%load`, and a later reader gets its line. One test, beside the
+  tests of `--batch` and `--json`: a `.repl` file with a failed `%save` ends
+  `--batch` with status 1 and gives a `--json` record with the status
+  `error`. `tests/test_mcp.py`, with its `Client`: `save_cpp` into a missing
+  directory, and `save_cpp` and `run_cpp_file` with `~nosuchuser`, answer
+  with `isError`, and the next call gets its answer. `run_cpp` with `%load
+  /dev/stdin` answers with `isError` and `not a regular file`, and the next
+  call gets its answer.
+- *Amendment.* On 2026-12-12, after the review of the fix, the owner changed
+  item 3 and added items 7 and 8. The review found that `%load` of a FIFO
+  waited without end, that `%load /dev/stdin` made the MCP server read its
+  own requests as C++, and that the texts of status 1 named a failed compile
+  or link only. The same review found that a NUL byte in `~user` made the
+  helper of item 1 raise `ValueError`: the tests hold that case now. The
+  review of the amended fix found that the first form of item 7 opened a
+  FIFO before it checked the type, so a writer that waited lost its data,
+  where main only did a `stat`. It also found that a `%lib` whose library
+  does not load gives the status 1 and `error` too. Items 7 and 8 have the
+  corrections, inside the owner's decision: `%load` reads a regular file
+  only, and the texts name each file command that could not read or write
+  its file.
 
 **B2. cpp-repl starts with libstdc++ 12.**
 
@@ -261,12 +314,19 @@ its own.
 - *Tests.* `tests/test_package.py`, a text test: the prelude names `<format>`
   inside a guard only. `tests/test_integration.py`, a backend test: a session
   starts with `-nostdinc++ -isystem /usr/include/c++/12 -isystem
-  /usr/include/x86_64-linux-gnu/c++/12` and prints a vector; it skips where
-  `/usr/include/c++/12` is absent.
+  /usr/include/MULTIARCH/c++/12` and prints a vector. MULTIARCH is the
+  directory of the host's architecture, as Python's `sysconfig` gives it
+  (`x86_64-linux-gnu` on an x86-64 Debian or Ubuntu). The test skips where
+  Python gives no MULTIARCH, or where one of the two directories is absent.
 - *Evidence.* The image of CI has libstdc++ 13 only, so the backend test skips
   there, and `make test-docker` then shows 8 skips. The pull request records
   two runs: the owner's machine, and a `debian:12` container where apt.llvm.org has the
   suite.
+- *Amendment.* On 2026-12-12, after the review of the fix, the owner changed
+  the backend test: it takes the directory of the host's architecture. The
+  first form of the test took the first `*-linux-gnu` directory in the order
+  of the names. On a host with the headers of more than one architecture,
+  that is `aarch64` or `i386` before `x86_64`.
 
 Each fix has its issue, its branch and its pull request. Its specification is
 in `plans/objective-2-ready-for-others.md`, which PR 1 puts on main first.

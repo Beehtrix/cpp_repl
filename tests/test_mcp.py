@@ -183,6 +183,38 @@ def test_save_cpp_reset_and_quit(client, tmp_path):
     assert client.close() == 0
 
 
+def test_a_wrong_path_answers_with_an_error_and_keeps_the_server(client, tmp_path):
+    """save_cpp into a missing directory, and save_cpp and run_cpp_file with
+    a ~user that has no home directory, answer with isError, and the next
+    call gets its answer."""
+    client.initialize()
+    client.call('run_cpp', code='say("one");\n')
+    r = client.call('save_cpp', path='missing/saved.cpp')['result']
+    assert r['isError'] is True
+    assert r['content'][0]['text'] == (f'c++> %save-cpp {tmp_path}/missing/saved.cpp\n'
+                                       f'%save-cpp: cannot write {tmp_path}/missing/saved.cpp: '
+                                       'No such file or directory\n[exit 1]\n')
+    r = client.call('save_cpp', path='~nosuchuser-cpp-repl/saved.cpp')['result']
+    assert r['isError'] is True and 'cannot write' in r['content'][0]['text']
+    r = client.call('run_cpp_file', path='~nosuchuser-cpp-repl/prog.cpp')['result']
+    assert r['isError'] is True
+    assert r['content'][0]['text'] == 'cannot read ~nosuchuser-cpp-repl/prog.cpp: No such file or directory\n'
+    assert client.call('run_cpp', code='say("on");\n')['result']['content'][0]['text'] == 'c++> say("on");\non\n'
+    assert client.close() == 0
+
+
+def test_a_load_of_stdin_reads_nothing_of_the_requests(client):
+    """%load /dev/stdin through run_cpp names the server's own requests, a
+    pipe: it answers with isError, and the next call gets its answer."""
+    client.initialize()
+    r = client.call('run_cpp', code='%load /dev/stdin\n')['result']
+    assert r['isError'] is True
+    assert r['content'][0]['text'] == ('c++> %load /dev/stdin\n'
+                                       '%load: cannot read /dev/stdin: not a regular file\n[exit 1]\n')
+    assert client.call('run_cpp', code='say("on");\n')['result']['content'][0]['text'] == 'c++> say("on");\non\n'
+    assert client.close() == 0
+
+
 def test_protocol_errors_leave_the_server_up(client):
     client.initialize()
     assert client.request('resources/list')['error']['code'] == -32601

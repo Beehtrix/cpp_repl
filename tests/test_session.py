@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -473,6 +474,100 @@ def test_save_and_save_cpp(tmp_path, monkeypatch, made):
             '  int cap2 = 1;\n  auto h = [cap2](int q) { return q + cap2; };\n  return 0;\n}') in cpp
 
 
+@pytest.mark.parametrize('command', ['%save', '%save-cpp'])
+@pytest.mark.parametrize('target', ['missing directory', 'directory', 'unknown user', 'NUL in ~user'])
+def test_a_save_that_cannot_write_keeps_the_session(tmp_path, monkeypatch, made, command, target):
+    """A %save or %save-cpp that cannot write its file gives one line and
+    counts as a failed input. The journal is the same, and the next input
+    runs. A ~user with no home directory stays as typed, and so does a
+    ~user with a NUL byte, which no user name holds."""
+    monkeypatch.chdir(tmp_path)
+    s, stream = make(tmp_path, monkeypatch)
+    made.append(s)
+    assert s.run_input('say("before");')
+    journal = list(s.journal)
+    arg = {'missing directory': str(tmp_path / 'missing' / 'saved'), 'directory': str(tmp_path),
+           'unknown user': '~nosuchuser-cpp-repl/saved', 'NUL in ~user': '~no\0user/saved'}[target]
+    assert s.run_input(f'{command} {arg}')
+    reason = {'directory': 'Is a directory',
+              'NUL in ~user': 'embedded null byte'}.get(target, 'No such file or directory')
+    assert stream.getvalue().endswith(f'{command}: cannot write {arg}: {reason}\n')
+    assert s.journal == journal and s.failures == 1
+    assert s.run_input('say("after");')
+    assert stream.getvalue().endswith('after\n')
+
+
+@pytest.mark.parametrize('target', ['missing file', 'directory', 'not UTF-8'])
+def test_a_load_that_cannot_read_keeps_the_session(tmp_path, monkeypatch, made, target):
+    """A %load that cannot read its file gives one line and counts as a
+    failed input; %load with no file gives its usage line."""
+    s, stream = make(tmp_path, monkeypatch)
+    made.append(s)
+    (tmp_path / 'latin1.repl').write_bytes(b'say("caf\xe9");\n')
+    assert s.run_input('%load')
+    assert stream.getvalue() == 'usage: %load FILE (a C++ source or a .repl)\n' and s.failures == 0
+    arg = {'missing file': str(tmp_path / 'none.repl'), 'directory': str(tmp_path),
+           'not UTF-8': str(tmp_path / 'latin1.repl')}[target]
+    assert s.run_input(f'%load {arg}')
+    last = stream.getvalue().splitlines()[-1]
+    assert last.startswith(f'%load: cannot read {arg}: ')
+    if target == 'not UTF-8':
+        assert "can't decode byte 0xe9" in last
+    assert s.journal == [] and s.failures == 1
+    assert s.run_input('say("after");')
+    assert stream.getvalue().endswith('after\n')
+
+
+@pytest.mark.parametrize('target', ['FIFO', 'device', 'socket'])
+def test_a_load_of_a_file_that_is_not_regular_reads_nothing(tmp_path, monkeypatch, made, target):
+    """%load reads a regular file only: a FIFO, a device or a socket gives
+    one line at once and counts as a failed input. The %load opens no FIFO:
+    its writer still waits, and a later reader gets its line. The next input
+    runs."""
+    monkeypatch.chdir(tmp_path)
+    s, stream = make(tmp_path, monkeypatch)
+    made.append(s)
+    if target == 'socket':
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.bind('sock')   # a relative path, as a socket's path holds 107 bytes; the file stays
+    arg = {'FIFO': 'fifo', 'device': '/dev/null', 'socket': 'sock'}[target]
+    writer = None
+
+    def waited(signum, frame):
+        pytest.fail(f'%load {arg}, or its FIFO, waited 10 s')
+
+    previous = signal.signal(signal.SIGALRM, waited)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, 10)
+        if target == 'FIFO':
+            os.mkfifo('fifo')
+            # A writer that waits in its open of the FIFO before the %load starts.
+            writer = subprocess.Popen([sys.executable, '-c', 'print("open", flush=True); '
+                                       'open("fifo", "w").write("int from_writer = 1;\\n")'],
+                                      stdout=subprocess.PIPE, text=True)
+            assert writer.stdout.readline() == 'open\n'
+            time.sleep(0.2)
+        assert s.run_input(f'%load {arg}')
+        assert stream.getvalue().endswith(f'%load: cannot read {arg}: not a regular file\n')
+        if writer:
+            time.sleep(0.3)
+            assert writer.poll() is None   # the writer still waits for a reader
+            with open('fifo') as f:
+                assert f.read() == 'int from_writer = 1;\n'
+            assert writer.wait() == 0
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+        if writer:
+            if writer.poll() is None:
+                writer.kill()
+            writer.wait()
+            writer.stdout.close()
+    assert s.journal == [] and s.failures == 1
+    assert s.run_input('say("after");')
+    assert stream.getvalue().endswith('after\n')
+
+
 def test_a_backend_that_never_answers(tmp_path, monkeypatch):
     monkeypatch.setattr(session_module, 'STARTUP_DEADLINE', 1)
     with pytest.raises(SessionError, match='no answer within 1 s'):
@@ -618,6 +713,27 @@ def test_batch_says_what_the_configuration_changed(tmp_path):
     run = subprocess.run([sys.executable, str(CPP_REPL), '--no-config', '-std=c++17', '--batch', '--json', 'p.repl'],
                          cwd=tmp_path, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True)
     assert json.loads(run.stdout.splitlines()[0]) == {'note': '-std=c++17 raised to -std=c++20: the prelude needs C++20'}
+
+
+def test_a_save_that_cannot_write_fails_a_batch_run(tmp_path):
+    """A failed %save is a failed input: --batch goes on, then ends with
+    status 1, and --json gives its record the status error."""
+    (tmp_path / 'p.repl').write_text('say("hi");\n%save missing/saved.repl\nsay("after");\n')
+    env = dict(os.environ, CPP_REPL_CLANG_REPL=str(FAKE), NO_COLOR='1')
+
+    def run(*args):
+        return subprocess.run([sys.executable, str(CPP_REPL), '--no-config', '--batch', *args, 'p.repl'],
+                              cwd=tmp_path, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                              timeout=60)
+
+    done = run()
+    assert (done.returncode, done.stdout) == (1, 'c++> say("hi");\nhi\nc++> %save missing/saved.repl\n'
+                                                 '%save: cannot write missing/saved.repl: No such file or directory\n'
+                                                 'c++> say("after");\nafter\n')
+    records = [json.loads(line) for line in run('--json').stdout.splitlines()]
+    assert [r.get('status') for r in records[:3]] == ['ok', 'error', 'ok']
+    assert records[1]['output'] == '%save: cannot write missing/saved.repl: No such file or directory\n'
+    assert records[-1] == {'exit': 1, 'inputs': 3, 'failures': 1, 'skipped': 0}
 
 
 def test_batch_without_files_and_serve_with_them_say_so(tmp_path):

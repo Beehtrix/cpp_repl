@@ -115,6 +115,22 @@ def printer_hint(name):
     return f'[{name} prints as <{name}>: an operator<<{where}, or a repl::Put<{name}> specialisation, gives it a printer]'
 
 
+def command_path(text):
+    """The path that a command names: a leading ~ or ~user expanded as a
+    shell expands it. A ~ or ~user that has no home directory stays as
+    typed."""
+    try:
+        return Path(os.path.expanduser(text))
+    except ValueError:   # a NUL byte or a lone surrogate in ~user, which no user name holds
+        return Path(text)
+
+
+def _reason(error):
+    """Why a file could not be read or written: the error's strerror, or
+    its text when it has none."""
+    return getattr(error, 'strerror', None) or str(error)
+
+
 class SessionError(Exception):
     """The session cannot go on: clang-repl does not start."""
 
@@ -171,14 +187,16 @@ class JsonOutput(Output):
     (cpp-repl --json): {"input": N, "file": PATH, "line": N, "status": S,
     "seconds": T, "run_seconds": T, "output": TEXT, "notes": [TEXT, ...],
     "returned": N}, where status is the first of ok, error (it did not
-    compile), link, exception (one left the input uncaught), crash, exit (the
-    program called exit()), stuck, timeout or interrupted, run_seconds is how
-    long a statement's code ran, compiling it apart (a declaration at file
-    scope has none), and returned is main's return value when the input
-    returned. Anything written between inputs is {"output": TEXT}
-    or {"note": TEXT}, and the last line is {"exit": STATUS, "inputs": N,
-    "failures": N, "skipped": N}, skipped being the inputs left unrun once
-    the program ended or --stop-on-error stopped the run."""
+    compile, a %save, %save-cpp or %load could not write or read its file,
+    or a %lib could not load its library), link, exception (one left the
+    input uncaught), crash, exit (the program called exit()), stuck, timeout
+    or interrupted, run_seconds is how long a statement's code ran,
+    compiling it apart (a declaration at file scope has none), and returned
+    is main's return value when the input returned. Anything written
+    between inputs is {"output": TEXT} or {"note": TEXT}, and the last line
+    is {"exit": STATUS, "inputs": N, "failures": N, "skipped": N}, skipped
+    being the inputs left unrun once the program ended or --stop-on-error
+    stopped the run."""
 
     def __init__(self, stream=None):
         super().__init__(stream)
@@ -256,12 +274,13 @@ def format_seconds(seconds):
 
 
 _INCLUDE_NAME = re.compile(r'\s*#\s*include\s*["<]([^">]*)[">]')
-# Headers of C++23 and C++26 that a standard library may lack yet: the
+# Headers of C++20, C++23 and C++26 that a standard library may lack yet: the
 # standard each came with, and which libraries have it.
-_NEWER_HEADERS = {'print': ('C++23', 'libstdc++ 14 and libc++ 17'), 'generator': ('C++23', 'libstdc++ 14'),
-                  'mdspan': ('C++23', 'libstdc++ 16 and libc++ 18'), 'flat_map': ('C++23', 'libstdc++ 15 and libc++ 20'),
-                  'flat_set': ('C++23', 'libstdc++ 15 and libc++ 20'), 'spanstream': ('C++23', 'libstdc++ 12'),
-                  'stdfloat': ('C++23', 'libstdc++ 13'), 'text_encoding': ('C++26', 'libstdc++ 15')}
+_NEWER_HEADERS = {'format': ('C++20', 'libstdc++ 13 and libc++'), 'print': ('C++23', 'libstdc++ 14 and libc++ 17'),
+                  'generator': ('C++23', 'libstdc++ 14'), 'mdspan': ('C++23', 'libstdc++ 16 and libc++ 18'),
+                  'flat_map': ('C++23', 'libstdc++ 15 and libc++ 20'), 'flat_set': ('C++23', 'libstdc++ 15 and libc++ 20'),
+                  'spanstream': ('C++23', 'libstdc++ 12'), 'stdfloat': ('C++23', 'libstdc++ 13'),
+                  'text_encoding': ('C++26', 'libstdc++ 15')}
 # `import std;`: no clang-repl has a standard library module to import.
 _NO_MODULE = re.compile(r"fatal error: module '([^']+)' not found")
 
@@ -375,6 +394,15 @@ class Session:
 
     def _note(self, text):
         self.out.note(self.painter.note(text) if self.painter else text)
+
+    def _command_failed(self, line):
+        """A command that could not read or write its file: line, and the
+        input counts as failed, as one that failed to compile does. The
+        journal does not change."""
+        self.out.write(line)
+        self.out.failed('error')
+        self.failures += 1
+        return True
 
     # -- restoring --------------------------------------------------------
 
@@ -947,25 +975,31 @@ class Session:
             if not arg:
                 self.out.write(f'usage: {name} FILE\n')
             else:
-                path = Path(arg).expanduser()
+                path = command_path(arg)
                 where = ''
                 if name == '%save':
-                    path.write_text(''.join(e.text + '\n' for e in self.journal))
+                    program = ''.join(e.text + '\n' for e in self.journal)
                 else:
                     program, hoisted = self.as_cpp(path)
-                    path.write_text(program)
                     if hoisted:
                         where = f'; {", ".join(hoisted)} at file scope, for the functions and lambdas that use them'
+                try:
+                    path.write_text(program)
+                except (OSError, ValueError) as e:   # ValueError: an encoding error, a NUL in the path
+                    return self._command_failed(f'{name}: cannot write {arg}: {_reason(e)}\n')
                 n = len(self.journal)
                 self.out.write(f'saved {n} input{"s" if n != 1 else ""} to {path.resolve()}{where}\n')
         elif name == '%load':
-            if not arg or not Path(arg).expanduser().is_file():
+            if not arg:
                 self.out.write('usage: %load FILE (a C++ source or a .repl)\n')
             else:
-                inputs = inputs_from_file(Path(arg).expanduser(), skip=self.prelude_names)
+                try:
+                    inputs = inputs_from_file(command_path(arg), skip=self.prelude_names)
+                except (OSError, ValueError) as e:   # ValueError: a file that does not decode, a NUL in the path
+                    return self._command_failed(f'%load: cannot read {arg}: {_reason(e)}\n')
                 return self.run_inputs(inputs, echo=True) or not self.batch
         elif name == '%lib':
-            line = f'%lib {Path(arg).expanduser()}' if arg else '%lib'
+            line = f'%lib {command_path(arg)}' if arg else '%lib'
             output, result = self._send(line)
             if result == 'ok' and ANY_ERROR.search(plain(output)):
                 result = 'error'
